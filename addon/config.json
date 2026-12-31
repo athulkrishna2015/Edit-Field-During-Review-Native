@@ -10,5 +10,5 @@
     "undo_style": "per_field",
     "separate_editor_preferences": true,
     "reviewer_editor_preferences": {},
-    "preload_add_window": true
+    "preload_add_window": false
 }

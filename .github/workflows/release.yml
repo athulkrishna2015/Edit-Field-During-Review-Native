@@ -116,7 +116,7 @@ jobs:
       - name: Run unit tests
         run: |
           set -euo pipefail
-          python3 -m unittest tests.test_utils_and_version -v
+          python3 -m unittest discover -s tests -v
 
       - name: Build .ankiaddon
         id: build

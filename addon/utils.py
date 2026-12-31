@@ -7,11 +7,25 @@ from anki.cards import Card
 from anki.notes import Note
 from aqt import mw
 
-_FIELD_REPLACEMENT_RE = re.compile(r"{{([^{}]+)}}")
+# Match HTML comments, script/style blocks, HTML tags (respecting quoted
+# attributes), or Anki field replacements so we never inject `edit:` inside
+# HTML attributes, scripts, styles, or comments.
+_TEMPLATE_TOKEN_RE = re.compile(
+    r"(?P<skip>"
+    r"<!--.*?-->"
+    r"|<script\b[^>]*>.*?</script>"
+    r"|<style\b[^>]*>.*?</style>"
+    r"|<(?:[^<>\"']|\"[^\"]*\"|'[^']*')*>"
+    r")"
+    r"|(?P<field>{{([^{}]+)}})",
+    re.IGNORECASE | re.DOTALL,
+)
 
 
 def note_is_image_occlusion(note: Note) -> bool:
     model = note.model()
+    if not isinstance(model, dict):
+        return False
     kind = model.get("originalStockKind")
     if kind is None:
         config = model.get("config")
@@ -27,14 +41,20 @@ def note_is_image_occlusion(note: Note) -> bool:
         pass
 
     try:
-        return mw.backend.get_image_occlusion_fields(note.mid) is not None
+        backend = getattr(mw, "backend", None)
+        if backend is None:
+            return False
+        return backend.get_image_occlusion_fields(note.mid) is not None
     except Exception:
         return False
 
 
 def field_index_by_name(note: Note, field_name: str) -> Optional[int]:
-    for idx, field in enumerate(note.model()["flds"]):
-        if field["name"] == field_name:
+    model = note.model()
+    if not isinstance(model, dict):
+        return None
+    for idx, field in enumerate(model.get("flds", [])):
+        if field.get("name") == field_name:
             return idx
     return None
 
@@ -48,14 +68,18 @@ def template_name_for_card(card: Card) -> str:
 
 
 def _stable_model_exclusion(model: dict, config: dict) -> dict:
-    exclusions = config.get("exclusions_v2", {})
+    exclusions = config.get("exclusions_v2")
+    if not isinstance(exclusions, dict):
+        return {}
     model_id = str(model.get("id", ""))
     entry = exclusions.get(model_id, {})
     return entry if isinstance(entry, dict) else {}
 
 
 def _legacy_model_exclusion(model: dict, config: dict) -> dict:
-    exclusions = config.get("exclusions", {})
+    exclusions = config.get("exclusions")
+    if not isinstance(exclusions, dict):
+        return {}
     entry = exclusions.get(model.get("name", ""), {})
     return entry if isinstance(entry, dict) else {}
 
@@ -70,24 +94,26 @@ def note_type_disabled(model: dict, config: dict) -> bool:
 def template_disabled(model: dict, template: dict, config: dict) -> bool:
     stable = _stable_model_exclusion(model, config)
     if stable:
-        return template.get("ord") in stable.get("templates", [])
-    return template.get("name") in _legacy_model_exclusion(model, config).get(
-        "templates", []
-    )
+        templates = stable.get("templates", [])
+        return isinstance(templates, list) and template.get("ord") in templates
+    templates = _legacy_model_exclusion(model, config).get("templates", [])
+    return isinstance(templates, list) and template.get("name") in templates
 
 
 def field_disabled(model: dict, field: dict, config: dict) -> bool:
     stable = _stable_model_exclusion(model, config)
     if stable:
-        return field.get("ord") in stable.get("fields", [])
-    return field.get("name") in _legacy_model_exclusion(model, config).get(
-        "fields", []
-    )
+        fields = stable.get("fields", [])
+        return isinstance(fields, list) and field.get("ord") in fields
+    fields = _legacy_model_exclusion(model, config).get("fields", [])
+    return isinstance(fields, list) and field.get("name") in fields
 
 
 def field_allowed_for_card(card: Card, field_name: str, config: dict) -> bool:
     try:
         model = card.note().model()
+        if not isinstance(model, dict):
+            return True
         if note_type_disabled(model, config):
             return False
         field_idx = field_index_by_name(card.note(), field_name)
@@ -104,7 +130,10 @@ def field_allowed_for_card(card: Card, field_name: str, config: dict) -> bool:
 
 
 def card_has_any_allowed_field(card: Card, config: dict) -> bool:
-    for field in card.note().model()["flds"]:
+    model = card.note().model()
+    if not isinstance(model, dict):
+        return False
+    for field in model.get("flds", []):
         if field_allowed_for_card(card, field["name"], config):
             return True
     return False
@@ -112,7 +141,10 @@ def card_has_any_allowed_field(card: Card, config: dict) -> bool:
 
 def fallback_field_index_for_card(card: Card, config: dict) -> int:
     note = card.note()
-    model_fields = note.model()["flds"]
+    model = note.model()
+    model_fields = model.get("flds", []) if isinstance(model, dict) else []
+    if not model_fields:
+        return 0
 
     if note_is_image_occlusion(note):
         io_fields = None
@@ -162,7 +194,10 @@ def fallback_field_index_for_card(card: Card, config: dict) -> int:
 
 def add_edit_filter_to_template(template_html: str, field_names: set[str]) -> str:
     def replace(match: re.Match[str]) -> str:
-        inner = match.group(1).strip()
+        if match.group("skip") is not None:
+            return match.group(0)
+
+        inner = match.group(3).strip()
         if not inner or inner[0] in "#/^":
             return match.group(0)
 
@@ -174,7 +209,7 @@ def add_edit_filter_to_template(template_html: str, field_names: set[str]) -> st
         filters = parts[:-1]
         if field_name not in field_names:
             return match.group(0)
-        # Already has edit filter → leave as-is
+        # Already has edit filter -> leave as-is
         if any(filter_name.lower() == "edit" for filter_name in filters):
             return match.group(0)
         # Never wrap type-answer fields
@@ -186,4 +221,4 @@ def add_edit_filter_to_template(template_html: str, field_names: set[str]) -> st
 
         return "{{" + ":".join(["edit", *parts]) + "}}"
 
-    return _FIELD_REPLACEMENT_RE.sub(replace, template_html)
+    return _TEMPLATE_TOKEN_RE.sub(replace, template_html)

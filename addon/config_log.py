@@ -2,13 +2,22 @@
 
 from aqt.qt import *
 from aqt.qt import QApplication
-from .log_handler import get_log_content, clear_logs, connect_log_signal
+from .log_handler import (
+    clear_logs,
+    connect_log_signal,
+    disconnect_log_signal,
+    get_log_content,
+)
+
 
 class LogTab(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
+        self._signal_connected = False
         self._setup_ui()
         connect_log_signal(self._refresh_logs)
+        self._signal_connected = True
+        self.destroyed.connect(self.cleanup)
 
     def _setup_ui(self):
         # Wrap in a scroll area so the tab works on small windows
@@ -16,7 +25,7 @@ class LogTab(QWidget):
         scroll_area.setWidgetResizable(True)
         scroll_area.setFrameShape(QScrollArea.Shape.NoFrame)
         scroll_area.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        
+
         content_widget = QWidget()
         layout = QVBoxLayout(content_widget)
 
@@ -41,14 +50,18 @@ class LogTab(QWidget):
 
         self.auto_scroll_cb = QCheckBox("Auto-scroll")
         self.auto_scroll_cb.setChecked(True)
-        self.auto_scroll_cb.setToolTip("When enabled, the log view automatically scrolls to the bottom after each refresh")
+        self.auto_scroll_cb.setToolTip(
+            "When enabled, the log view automatically scrolls to the bottom after each refresh"
+        )
         btn_row.addWidget(self.auto_scroll_cb)
 
         layout.addLayout(btn_row)
 
         self.log_display = QTextEdit()
         self.log_display.setReadOnly(True)
-        self.log_display.setFont(QFontDatabase.systemFont(QFontDatabase.SystemFont.FixedFont))
+        self.log_display.setFont(
+            QFontDatabase.systemFont(QFontDatabase.SystemFont.FixedFont)
+        )
         layout.addWidget(self.log_display, 1)
 
         scroll_area.setWidget(content_widget)
@@ -56,19 +69,27 @@ class LogTab(QWidget):
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
         outer.addWidget(scroll_area)
-    
+
+    def cleanup(self) -> None:
+        if self._signal_connected:
+            self._signal_connected = False
+            disconnect_log_signal(self._refresh_logs)
+
     def _refresh_logs(self):
-        content = get_log_content()
-        if content != self.log_display.toPlainText():
-            self.log_display.setPlainText(content)
-            
-            if self.auto_scroll_cb.isChecked():
-                self.log_display.moveCursor(QTextCursor.MoveOperation.End)
-    
+        try:
+            content = get_log_content()
+            if content != self.log_display.toPlainText():
+                self.log_display.setPlainText(content)
+
+                if self.auto_scroll_cb.isChecked():
+                    self.log_display.moveCursor(QTextCursor.MoveOperation.End)
+        except RuntimeError:
+            self.cleanup()
+
     def _on_clear(self):
         clear_logs()
         self.log_display.clear()
-    
+
     def _on_copy(self):
         clipboard = QApplication.clipboard()
         if clipboard:

@@ -9,12 +9,12 @@ import os
 import json
 from aqt import mw, gui_hooks
 from aqt.qt import QTimer
-from .config import on_config_action
+
 
 def check_for_update_and_show_support():
     addon_package = mw.addonManager.addonFromModule(__name__)
     meta = mw.addonManager.addonMeta(addon_package)
-    
+
     # Get current version from manifest.json directly for better compatibility
     try:
         addon_path = os.path.dirname(__file__)
@@ -25,18 +25,23 @@ def check_for_update_and_show_support():
     except Exception as e:
         logger.error(f"Failed to read manifest.json: {e}")
         return
-    
+
     last_version = meta.get("last_version", "0.0.0")
     supporter_opt_out = meta.get("supporter_opt_out", False)
-    
+
     if current_version != last_version:
         logger.info(f"Addon updated from {last_version} to {current_version}")
         meta["last_version"] = current_version
         mw.addonManager.writeAddonMeta(addon_package, meta)
-        
+
         if not supporter_opt_out:
             logger.info("Opening Support tab automatically after update (deferred)")
-            # Defer opening to avoid crashing during init by letting the event loop start
-            QTimer.singleShot(1000, lambda: on_config_action(mw.addonManager, addon_package, None, initial_tab=1))
+            # Defer opening to avoid crashing during init by letting the event loop start.
+            # Route through reviewer.efdrc.on_config_action so any settings changes saved
+            # from this dialog take effect immediately.
+            QTimer.singleShot(
+                1000, lambda: reviewer.efdrc.on_config_action(initial_tab=1)
+            )
+
 
 gui_hooks.main_window_did_init.append(check_for_update_and_show_support)

@@ -13,3 +13,4 @@ Configure the Edit Field During Review (Native) add-on here.
 
 ## Advanced
 &separate_editor_preferences
+&preload_add_window

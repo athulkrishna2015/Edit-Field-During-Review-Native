@@ -24,6 +24,23 @@ def default_editor_preferences() -> Dict[str, Any]:
     }
 
 
+def default_config() -> Dict[str, Any]:
+    return {
+        "auto_enable": True,
+        "show_outline": False,
+        "exclusions": {},
+        "exclusions_v2": {},
+        "trigger_modifier": "Ctrl",
+        "trigger_action": "Click",
+        "show_review_button": False,
+        "enable_undo": False,
+        "undo_style": "per_field",
+        "separate_editor_preferences": True,
+        "reviewer_editor_preferences": default_editor_preferences(),
+        "preload_add_window": False,
+    }
+
+
 def collection_available() -> bool:
     return bool(getattr(mw, "col", None) and getattr(mw, "pm", None))
 
@@ -34,7 +51,7 @@ def collect_editor_preferences() -> Dict[str, Any]:
         return prefs
 
     profile = mw.pm.profile or {}
-    
+
     tags_collapsed = False
     try:
         from aqt.editor import EditorMode
@@ -124,7 +141,7 @@ def apply_editor_preferences(prefs: Dict[str, Any], editor: Any = None) -> None:
                 return
         except Exception:
             pass
-            
+
         if hasattr(mw.col, "conf") and isinstance(mw.col.conf, dict):
             if dict_key in mw.col.conf:
                 mw.col.conf[dict_key] = value
@@ -152,30 +169,25 @@ def apply_editor_preferences(prefs: Dict[str, Any], editor: Any = None) -> None:
         bool(prefs.get("paste_strips_formatting", False)),
     )
 
-    if editor:
-        editor.setupColourPalette()
+    if editor and hasattr(editor, "setupColourPalette"):
+        try:
+            editor.setupColourPalette()
+        except Exception:
+            pass
 
 
 def on_config_action(
     addon_manager: Any, module_name: str, on_save: Any, initial_tab: int = 0
 ) -> None:
-    config = addon_manager.getConfig(module_name)
-    if not isinstance(config, dict):
-        # Fallback to defaults if config is missing/corrupt.
-        config = {
-            "auto_enable": True,
-            "show_outline": False,
-            "exclusions": {},
-            "exclusions_v2": {},
-            "trigger_modifier": "Ctrl",
-            "trigger_action": "Click",
-            "show_review_button": False,
-            "enable_undo": False,
-            "undo_style": "per_field",
-            "separate_editor_preferences": True,
-            "reviewer_editor_preferences": default_editor_preferences(),
-            "preload_add_window": True,
-        }
+    raw_config = addon_manager.getConfig(module_name)
+    config = default_config()
+    if isinstance(raw_config, dict):
+        config.update(raw_config)
+        reviewer_prefs = default_editor_preferences()
+        if isinstance(raw_config.get("reviewer_editor_preferences"), dict):
+            reviewer_prefs.update(raw_config["reviewer_editor_preferences"])
+        config["reviewer_editor_preferences"] = reviewer_prefs
+
     dialog = QDialog(mw)
     dialog.setWindowTitle("EFDRN Configuration")
     dialog.setMinimumWidth(600)
@@ -192,7 +204,8 @@ def on_config_action(
     tabs.addTab(support_tab, "Support")
     tabs.addTab(log_tab, "Log")
 
-    tabs.setCurrentIndex(initial_tab)
+    if 0 <= initial_tab < tabs.count():
+        tabs.setCurrentIndex(initial_tab)
 
     btns = QDialogButtonBox(
         QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
@@ -201,8 +214,12 @@ def on_config_action(
     btns.rejected.connect(dialog.reject)
     layout.addWidget(btns)
 
-    if dialog.exec():
-        settings_tab.update_config(config)
-        addon_manager.writeConfig(module_name, config)
-        if on_save:
-            on_save()
+    try:
+        if dialog.exec():
+            settings_tab.update_config(config)
+            addon_manager.writeConfig(module_name, config)
+            if on_save:
+                on_save()
+    finally:
+        log_tab.cleanup()
+        support_tab.cleanup()

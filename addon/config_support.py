@@ -2,29 +2,32 @@
 
 import os
 from aqt import mw
-from aqt.utils import openLink
 from aqt.qt import (
     QApplication,
     QCheckBox,
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QPixmap,
     QPushButton,
     QScrollArea,
+    QTimer,
     QVBoxLayout,
     QWidget,
-    QPixmap,
     Qt,
 )
 from aqt.webview import AnkiWebView
 
+
 def get_addon_package():
     return mw.addonManager.addonFromModule(__name__)
+
 
 class SupportTab(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.addon_package = get_addon_package()
+        self.support_webview = None
         self._setup_ui()
 
     def _setup_ui(self):
@@ -33,7 +36,7 @@ class SupportTab(QWidget):
         scroll_area.setWidgetResizable(True)
         scroll_area.setFrameShape(QScrollArea.Shape.NoFrame)
         scroll_area.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        
+
         # Main content widget
         content_widget = QWidget()
         layout = QVBoxLayout(content_widget)
@@ -49,8 +52,12 @@ class SupportTab(QWidget):
         layout.addWidget(instr)
 
         # Supporter Opt-out
-        self.supporter_check = QCheckBox("I have supported this addon (Hide automatic update welcome)")
-        self.supporter_check.setToolTip("Checking this will prevent the Support tab from opening automatically after future updates.")
+        self.supporter_check = QCheckBox(
+            "I have supported this addon (Hide automatic update welcome)"
+        )
+        self.supporter_check.setToolTip(
+            "Checking this will prevent the Support tab from opening automatically after future updates."
+        )
         self.supporter_check.toggled.connect(self.on_supporter_check_toggled)
         layout.addWidget(self.supporter_check, 0, Qt.AlignmentFlag.AlignCenter)
         layout.addSpacing(10)
@@ -58,11 +65,11 @@ class SupportTab(QWidget):
         # Ko-fi Widget
         self.support_webview = AnkiWebView(self)
         self.support_webview.setFixedHeight(40)
-        kofi_html = f"""
+        kofi_html = """
         <html>
         <head>
         <style>
-          body {{ background-color: transparent; margin: 0; padding: 0; overflow: hidden; }}
+          body { background-color: transparent; margin: 0; padding: 0; overflow: hidden; }
         </style>
         <script type='text/javascript' src='https://storage.ko-fi.com/cdn/widget/Widget_2.js'></script>
         <script type='text/javascript'>
@@ -103,7 +110,14 @@ class SupportTab(QWidget):
             qr_path = os.path.join(base_path, "Support", filename)
             pixmap = QPixmap(qr_path)
             if not pixmap.isNull():
-                qr_label.setPixmap(pixmap.scaled(400, 400, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
+                qr_label.setPixmap(
+                    pixmap.scaled(
+                        400,
+                        400,
+                        Qt.AspectRatioMode.KeepAspectRatio,
+                        Qt.TransformationMode.SmoothTransformation,
+                    )
+                )
             else:
                 qr_label.setText("Image not found")
             qr_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -118,23 +132,30 @@ class SupportTab(QWidget):
             addr_label = QLineEdit(address)
             addr_label.setReadOnly(True)
             addr_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            addr_label.setStyleSheet("background: rgba(0,0,0,5%); border: 1px solid rgba(0,0,0,10%); border-radius: 3px; padding: 2px;")
+            addr_label.setStyleSheet(
+                "background: rgba(0,0,0,5%); border: 1px solid rgba(0,0,0,10%); border-radius: 3px; padding: 2px;"
+            )
             addr_label.setMinimumWidth(0)
-            
+
             copy_btn = QPushButton("Copy")
             copy_btn.setFixedWidth(80)
             copy_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-            
+
+            def reset_btn_text(btn=copy_btn):
+                try:
+                    btn.setText("Copy")
+                except RuntimeError:
+                    pass
+
             def on_copy(_=None, addr=address, btn=copy_btn):
                 clipboard = QApplication.clipboard()
                 if clipboard:
                     clipboard.setText(addr)
                     btn.setText("Copied!")
-                    from aqt.qt import QTimer
-                    QTimer.singleShot(2000, lambda: btn.setText("Copy"))
-            
+                    QTimer.singleShot(2000, reset_btn_text)
+
             copy_btn.clicked.connect(on_copy)
-            
+
             addr_row.addWidget(addr_label, 1)
             addr_row.addWidget(copy_btn)
             vbox.addWidget(addr_row_container, 0, Qt.AlignmentFlag.AlignCenter)
@@ -154,6 +175,14 @@ class SupportTab(QWidget):
         main_layout.addWidget(scroll_area)
 
         self.load_supporter_state()
+
+    def cleanup(self) -> None:
+        if self.support_webview is not None:
+            try:
+                self.support_webview.cleanup()
+            except Exception:
+                pass
+            self.support_webview = None
 
     def load_supporter_state(self):
         meta = mw.addonManager.addonMeta(self.addon_package)

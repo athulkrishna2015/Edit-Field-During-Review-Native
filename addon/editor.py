@@ -17,6 +17,9 @@ class EmbeddedReviewerEditor(Editor):
             QKeySequence.StandardKey.Redo,
         }
         disabled_strings = {"Ctrl+Z", "Ctrl+Y", "Ctrl+Shift+Z", "Meta+Z", "Meta+Shift+Z"}
+        portable_fmt = getattr(
+            getattr(QKeySequence, "SequenceFormat", None), "PortableText", None
+        )
         for child in self.widget.findChildren(QShortcut):
             try:
                 seq = child.key()
@@ -24,8 +27,8 @@ class EmbeddedReviewerEditor(Editor):
                 if seq in disabled_sequences:
                     child.setEnabled(False)
                     continue
-                key_str = seq.toString()
-                if key_str in disabled_strings:
+                key_str = seq.toString(portable_fmt) if portable_fmt is not None else seq.toString()
+                if key_str in disabled_strings or seq.toString() in disabled_strings:
                     child.setEnabled(False)
             except Exception:
                 continue
@@ -40,6 +43,8 @@ class EmbeddedReviewerEditor(Editor):
                 ord_idx = int(ord_str)
             except (ValueError, IndexError):
                 return None
+            if ord_idx < 0 or ord_idx >= len(self.note.fields):
+                return None
             try:
                 nid = int(nid_str)
             except ValueError:
@@ -47,10 +52,7 @@ class EmbeddedReviewerEditor(Editor):
             if nid != self.note.id:
                 return None
 
-            try:
-                self.note.fields[ord_idx] = self.mungeHTML(txt)
-            except IndexError:
-                return None
+            self.note.fields[ord_idx] = self.mungeHTML(txt)
 
             self.last_field_index = self.currentField = ord_idx
             try:

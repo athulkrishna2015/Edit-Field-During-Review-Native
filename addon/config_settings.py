@@ -14,11 +14,13 @@ UNDO_STYLE_MAP = {
     "In-Editor Only": "editor_only",
 }
 
+
 class SettingsTab(QWidget):
     def __init__(self, config: Dict[str, Any], mw: Any):
         super().__init__()
         self.config = config
         self.mw = mw
+        self._tree_populated = False
         self._setup_ui()
 
     def _setup_ui(self):
@@ -132,7 +134,7 @@ class SettingsTab(QWidget):
             "Keep reviewer editor preferences separate from Anki's main editor"
         )
         self.separate_prefs_cb.setChecked(
-            self.config.get("separate_editor_preferences", False)
+            self.config.get("separate_editor_preferences", True)
         )
         self.separate_prefs_cb.setToolTip(
             "When enabled, the embedded editor maintains its own independent preferences "
@@ -143,12 +145,11 @@ class SettingsTab(QWidget):
         grid.addWidget(self.separate_prefs_cb, 8, 0, 1, 2)
 
         self.preload_add_cb = QCheckBox("Preload Add Cards window for faster opening")
-        self.preload_add_cb.setChecked(self.config.get("preload_add_window", True))
+        self.preload_add_cb.setChecked(self.config.get("preload_add_window", False))
         self.preload_add_cb.setToolTip(
             "When enabled, the Add Cards dialog is constructed in the background while "
-            "you're in review mode.\n\n"
-            "This makes the Add Cards window open almost instantly when you need it, "
-            "while preserving your currently selected deck."
+            "you're in review mode (never during Anki startup).\n\n"
+            "Disabled by default to keep memory usage and background webview work low."
         )
         grid.addWidget(self.preload_add_cb, 10, 0, 1, 2)
 
@@ -202,9 +203,13 @@ class SettingsTab(QWidget):
 
     def _populate_tree(self):
         try:
-            models = self.mw.col.models.all()
+            col = getattr(self.mw, "col", None)
+            if col is None:
+                return
+            models = col.models.all()
         except Exception:
             return
+        self._tree_populated = True
         for model in models:
             nt_item = QTreeWidgetItem(self.tree, [model["name"]])
             model_id = str(model["id"])
@@ -246,8 +251,11 @@ class SettingsTab(QWidget):
                 )
 
     def _set_all_items(self, state: Qt.CheckState) -> None:
+        checkable_kinds = {"model", "template", "field"}
+
         def apply_to_item(item: QTreeWidgetItem) -> None:
-            item.setCheckState(0, state)
+            if item.data(0, ENTRY_KIND_ROLE) in checkable_kinds:
+                item.setCheckState(0, state)
             for idx in range(item.childCount()):
                 apply_to_item(item.child(idx))
 
@@ -255,47 +263,7 @@ class SettingsTab(QWidget):
             apply_to_item(self.tree.topLevelItem(idx))
 
     def update_config(self, config: Dict[str, Any]):
-        new_exclusions = {}
-        new_exclusions_v2 = {}
-        for idx in range(self.tree.topLevelItemCount()):
-            note_type_item = self.tree.topLevelItem(idx)
-            model_id = str(note_type_item.data(0, MODEL_ID_ROLE) or "")
-            disabled = note_type_item.checkState(0) == Qt.CheckState.Unchecked
-            
-            # Helper to get unchecked children from a root item
-            def get_unchecked_data(root_item_idx, data_role=None):
-                root = note_type_item.child(root_item_idx)
-                results = []
-                for i in range(root.childCount()):
-                    child = root.child(i)
-                    if child.checkState(0) == Qt.CheckState.Unchecked:
-                        if data_role is not None:
-                            val = child.data(0, data_role)
-                            if val is not None:
-                                results.append(val)
-                        else:
-                            results.append(child.text(0))
-                return results
-
-            disabled_templates = get_unchecked_data(0)
-            disabled_template_ords = get_unchecked_data(0, ENTRY_ORD_ROLE)
-            disabled_fields = get_unchecked_data(1)
-            disabled_field_ords = get_unchecked_data(1, ENTRY_ORD_ROLE)
-
-            if disabled or disabled_templates or disabled_fields:
-                new_exclusions[note_type_item.text(0)] = {
-                    "disabled": disabled,
-                    "templates": disabled_templates,
-                    "fields": disabled_fields,
-                }
-            if model_id and (disabled or disabled_template_ords or disabled_field_ords):
-                new_exclusions_v2[model_id] = {
-                    "disabled": disabled,
-                    "templates": disabled_template_ords,
-                    "fields": disabled_field_ords,
-                }
-
-        config.update({
+        updates: Dict[str, Any] = {
             "auto_enable": self.auto_cb.isChecked(),
             "show_outline": self.outline_cb.isChecked(),
             "trigger_modifier": self.mod_combo.currentText(),
@@ -305,6 +273,51 @@ class SettingsTab(QWidget):
             "undo_style": UNDO_STYLE_MAP.get(self.undo_style_combo.currentText(), "per_field"),
             "separate_editor_preferences": self.separate_prefs_cb.isChecked(),
             "preload_add_window": self.preload_add_cb.isChecked(),
-            "exclusions": new_exclusions,
-            "exclusions_v2": new_exclusions_v2,
-        })
+        }
+
+        if self._tree_populated:
+            new_exclusions = {}
+            new_exclusions_v2 = {}
+            for idx in range(self.tree.topLevelItemCount()):
+                note_type_item = self.tree.topLevelItem(idx)
+                model_id = str(note_type_item.data(0, MODEL_ID_ROLE) or "")
+                disabled = note_type_item.checkState(0) == Qt.CheckState.Unchecked
+
+                def get_unchecked_data(root_item_idx, data_role=None):
+                    root = note_type_item.child(root_item_idx)
+                    if root is None:
+                        return []
+                    results = []
+                    for i in range(root.childCount()):
+                        child = root.child(i)
+                        if child.checkState(0) == Qt.CheckState.Unchecked:
+                            if data_role is not None:
+                                val = child.data(0, data_role)
+                                if val is not None:
+                                    results.append(val)
+                            else:
+                                results.append(child.text(0))
+                    return results
+
+                disabled_templates = get_unchecked_data(0)
+                disabled_template_ords = get_unchecked_data(0, ENTRY_ORD_ROLE)
+                disabled_fields = get_unchecked_data(1)
+                disabled_field_ords = get_unchecked_data(1, ENTRY_ORD_ROLE)
+
+                if disabled or disabled_templates or disabled_fields:
+                    new_exclusions[note_type_item.text(0)] = {
+                        "disabled": disabled,
+                        "templates": disabled_templates,
+                        "fields": disabled_fields,
+                    }
+                if model_id and (disabled or disabled_template_ords or disabled_field_ords):
+                    new_exclusions_v2[model_id] = {
+                        "disabled": disabled,
+                        "templates": disabled_template_ords,
+                        "fields": disabled_field_ords,
+                    }
+
+            updates["exclusions"] = new_exclusions
+            updates["exclusions_v2"] = new_exclusions_v2
+
+        config.update(updates)

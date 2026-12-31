@@ -7,6 +7,11 @@
             isImageOcclusion: false,
             showOutline: false
         },
+        _triggerListener: null,
+        _triggerEventType: null,
+        _keydownListener: null,
+        _keyupListener: null,
+        _blurListener: null,
         isImageOcclusionTarget: function(element) {
             const mediaTags = new Set([
                 'img',
@@ -21,7 +26,7 @@
                 'use'
             ]);
 
-            let el = element;
+            let el = element && element.nodeType !== 1 ? element.parentElement : element;
             while (el && el !== document.body) {
                 const tagName = (el.tagName || '').toLowerCase();
                 if (mediaTags.has(tagName)) {
@@ -29,10 +34,12 @@
                 }
                 if (
                     el.id === 'image' ||
-                    el.classList.contains('image-occlusion') ||
-                    el.classList.contains('canvas-container') ||
-                    el.classList.contains('upper-canvas') ||
-                    el.classList.contains('lower-canvas')
+                    (el.classList && (
+                        el.classList.contains('image-occlusion') ||
+                        el.classList.contains('canvas-container') ||
+                        el.classList.contains('upper-canvas') ||
+                        el.classList.contains('lower-canvas')
+                    ))
                 ) {
                     return true;
                 }
@@ -96,6 +103,55 @@
 
             middle.insertAdjacentElement('afterend', placeholderCell);
         },
+        _detachListeners: function() {
+            if (this._triggerListener && this._triggerEventType) {
+                document.removeEventListener(this._triggerEventType, this._triggerListener, true);
+                this._triggerListener = null;
+                this._triggerEventType = null;
+            }
+            if (this._keydownListener) {
+                window.removeEventListener('keydown', this._keydownListener);
+                this._keydownListener = null;
+            }
+            if (this._keyupListener) {
+                window.removeEventListener('keyup', this._keyupListener);
+                this._keyupListener = null;
+            }
+            if (this._blurListener) {
+                window.removeEventListener('blur', this._blurListener);
+                this._blurListener = null;
+            }
+        },
+        _syncBodyClasses: function() {
+            if (!document.body) {
+                return;
+            }
+            if (this.config.showOutline) {
+                document.body.classList.add('efdrc-outlines');
+            } else {
+                document.body.classList.remove('efdrc-outlines');
+            }
+            if (this.config.modifier === 'None') {
+                document.body.classList.add('efdrc-active');
+            } else {
+                document.body.classList.remove('efdrc-active');
+            }
+        },
+        updateConfig: function(conf) {
+            if (!conf) {
+                return;
+            }
+            const prevAction = this.config.action;
+            this.config = Object.assign({}, this.config, conf);
+            if (this.config.mode === 'bottom') {
+                return;
+            }
+            if (prevAction !== this.config.action || !this._triggerListener) {
+                this.setup();
+                return;
+            }
+            this._syncBodyClasses();
+        },
         setup: function(conf) {
             if (conf) {
                 this.config = Object.assign({}, this.config, conf);
@@ -106,24 +162,24 @@
                 return;
             }
 
-            if (this.config.showOutline) {
-                document.body.classList.add('efdrc-outlines');
-            } else {
-                document.body.classList.remove('efdrc-outlines');
-            }
+            this._detachListeners();
+            this._syncBodyClasses();
 
-            const handleTrigger = (event) => {
+            this._triggerListener = (event) => {
                 const modifierMap = {
                     'Ctrl': event.ctrlKey || event.metaKey,
                     'Shift': event.shiftKey,
                     'Alt': event.altKey,
                     'None': true
                 };
-                
+
                 if (modifierMap[this.config.modifier]) {
                     let el = event.target;
+                    if (el && el.nodeType !== 1) {
+                        el = el.parentElement;
+                    }
                     while (el && el !== document.body) {
-                        if (el.hasAttribute('data-efdrc-idx')) {
+                        if (el.hasAttribute && el.hasAttribute('data-efdrc-idx')) {
                             const idx = el.getAttribute('data-efdrc-idx');
                             window.pycmd('EFDRC!edit#' + idx);
                             event.preventDefault();
@@ -141,10 +197,13 @@
                 }
             };
 
-            const eventType = this.config.action === 'DoubleClick' ? 'dblclick' : 'click';
-            document.addEventListener(eventType, handleTrigger, true);
+            this._triggerEventType = this.config.action === 'DoubleClick' ? 'dblclick' : 'click';
+            document.addEventListener(this._triggerEventType, this._triggerListener, true);
 
             const updateActiveState = (e, isDown) => {
+                if (!document.body) {
+                    return;
+                }
                 const keys = {
                     'Ctrl': ['Control', 'Meta'],
                     'Shift': ['Shift'],
@@ -158,11 +217,17 @@
                 }
             };
 
-            window.addEventListener('keydown', (e) => updateActiveState(e, true));
-            window.addEventListener('keyup', (e) => updateActiveState(e, false));
-            window.addEventListener('blur', () => document.body.classList.remove('efdrc-active'));
-            
-            if (this.config.modifier === 'None') document.body.classList.add('efdrc-active');
+            this._keydownListener = (e) => updateActiveState(e, true);
+            this._keyupListener = (e) => updateActiveState(e, false);
+            this._blurListener = () => {
+                if (document.body && this.config.modifier !== 'None') {
+                    document.body.classList.remove('efdrc-active');
+                }
+            };
+
+            window.addEventListener('keydown', this._keydownListener);
+            window.addEventListener('keyup', this._keyupListener);
+            window.addEventListener('blur', this._blurListener);
         }
     };
 })();

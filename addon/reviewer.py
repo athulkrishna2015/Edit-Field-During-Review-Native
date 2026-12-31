@@ -23,6 +23,19 @@ from . import utils
 from .editor import EmbeddedReviewerEditor
 from .log_handler import logger
 
+_BLOCK_TAG_RE = re.compile(
+    r"<(?:table|thead|tbody|tfoot|tr|th|td|ul|ol|li|p|div|h[1-6]|blockquote|pre|hr|section|article|figure|dl|details)\b",
+    re.IGNORECASE,
+)
+_AI_HINTS_BLOCK_RE = re.compile(
+    r'<div[^>]*class=["\'][^"\']*\bai-hints-json\b[^"\']*["\'][^>]*>.*?</div>',
+    re.DOTALL | re.IGNORECASE,
+)
+_ALREADY_WRAPPED_RE = re.compile(
+    r"^\s*<(?:span|div)\s+data-efdrc-idx=",
+    re.IGNORECASE,
+)
+
 
 def _is_missing_card_error(exc: BaseException) -> bool:
     """Recognize Anki's missing-card errors across backend versions."""
@@ -56,19 +69,21 @@ class EFDRC:
         self.preload_timer = QTimer(mw)
         self.preload_timer.setSingleShot(True)
         qconnect(self.preload_timer.timeout, self._run_deferred_preload)
+        self.add_window_preload_timer = QTimer(mw)
+        self.add_window_preload_timer.setSingleShot(True)
+        qconnect(self.add_window_preload_timer.timeout, self._preload_add_window)
         self.refocus_timer = QTimer(mw)
         self.refocus_timer.setSingleShot(True)
         qconnect(self.refocus_timer.timeout, self._restore_editor_focus)
 
         self.profile_is_closing = False
         self.add_window_last_deck_id = None
-        self._defer_count = 0
+        self._last_synced_add_cards_deck_id = None
         self.load_config()
         self._filter_cache: Dict[str, bool] = {}
 
         gui_hooks.webview_did_receive_js_message.append(self.on_js_message)
         gui_hooks.reviewer_did_show_question.append(self.on_reviewer_rendered)
-        gui_hooks.reviewer_did_show_question.append(self.on_reviewer_did_show_question)
         gui_hooks.reviewer_did_show_answer.append(self.on_reviewer_rendered)
         gui_hooks.state_shortcuts_will_change.append(self.on_state_shortcuts_will_change)
         gui_hooks.state_did_change.append(self.on_state_did_change)
@@ -88,43 +103,29 @@ class EFDRC:
         # Patch dialog manager for preloading AddCards
         self._patch_dialogs_open()
 
-        # If profile/collection is already loaded (e.g. after addon reload)
-        if getattr(mw, "col", None) is not None:
-            self.schedule_add_window_preload(delay_ms=500)
-
         if getattr(mw, "state", None) == "review":
             self.schedule_editor_preload()
+            self.schedule_add_window_preload(delay_ms=2000)
 
     def load_config(self) -> None:
-        self.config = mw.addonManager.getConfig(self.addon_name) or {
-            "auto_enable": True,
-            "show_outline": False,
-            "exclusions": {},
-            "exclusions_v2": {},
-            "trigger_modifier": "Ctrl",
-            "trigger_action": "Click",
-            "show_review_button": False,
-            "separate_editor_preferences": True,
-            "reviewer_editor_preferences": {},
-            "preload_add_window": True,
-        }
-        self.config.setdefault("show_outline", False)
-        self.config.setdefault("enable_undo", False)
-        self.config.setdefault("undo_style", "per_field")
-        self.config.setdefault("show_review_button", False)
-        self.config.setdefault("separate_editor_preferences", True)
-        self.config.setdefault("preload_add_window", True)
-        self.config.setdefault("exclusions_v2", {})
-        reviewer_prefs = self.config.setdefault("reviewer_editor_preferences", {})
-        for key, value in cfg.default_editor_preferences().items():
-            reviewer_prefs.setdefault(key, value)
+        raw = mw.addonManager.getConfig(self.addon_name)
+        config = cfg.default_config()
+        if isinstance(raw, dict):
+            config.update(raw)
+            reviewer_prefs = cfg.default_editor_preferences()
+            if isinstance(raw.get("reviewer_editor_preferences"), dict):
+                reviewer_prefs.update(raw["reviewer_editor_preferences"])
+            config["reviewer_editor_preferences"] = reviewer_prefs
+        self.config = config
 
     def _should_separate_editor_preferences(self) -> bool:
-        return bool(self.config.get("separate_editor_preferences", False))
+        return bool(self.config.get("separate_editor_preferences", True))
 
     def _reviewer_editor_preferences(self) -> Dict[str, Any]:
         prefs = dict(cfg.default_editor_preferences())
-        prefs.update(self.config.get("reviewer_editor_preferences", {}))
+        stored = self.config.get("reviewer_editor_preferences", {})
+        if isinstance(stored, dict):
+            prefs.update(stored)
         return prefs
 
     def _activate_reviewer_editor_preferences(self) -> None:
@@ -148,18 +149,58 @@ class EFDRC:
 
     def _refresh_editor_controls(self) -> None:
         if self.done_btn:
-            self.done_btn.setText("Done (Ctrl+Enter)")
+            try:
+                self.done_btn.setText("Done (Ctrl+Enter)")
+            except RuntimeError:
+                pass
 
     def _apply_shortcut_config(self) -> None:
         self._refresh_editor_controls()
 
-    def on_config_action(self) -> None:
+    def _sync_reviewer_js_config(self, card: Optional[Card] = None) -> None:
+        if getattr(mw, "state", None) != "review":
+            return
+        reviewer = getattr(mw, "reviewer", None)
+        web = getattr(reviewer, "web", None)
+        if not web:
+            return
+        if card is None:
+            card = getattr(reviewer, "card", None)
+        is_io = False
+        if card is not None:
+            try:
+                is_io = utils.note_is_image_occlusion(card.note())
+            except Exception:
+                is_io = False
+        js_conf = {
+            "modifier": self.config.get("trigger_modifier", "Ctrl"),
+            "action": self.config.get("trigger_action", "Click"),
+            "showOutline": bool(self.config.get("show_outline", False)),
+            "isImageOcclusion": bool(is_io),
+        }
+        try:
+            web.eval(
+                f"if (window.EFDRC && typeof EFDRC.updateConfig === 'function') "
+                f"{{ EFDRC.updateConfig({json.dumps(js_conf)}); }}"
+            )
+        except Exception:
+            pass
+
+    def on_config_action(self, initial_tab: int = 0) -> None:
         def on_save():
             self.load_config()
             self._filter_cache.clear()
             self._apply_shortcut_config()
+            self._sync_reviewer_js_config()
+            if not self.config.get("preload_add_window", False):
+                self.cancel_add_window_preload()
+                self._close_hidden_preloaded_add_cards()
+            elif getattr(mw, "state", None) == "review":
+                self.schedule_add_window_preload(delay_ms=2000)
 
-        cfg.on_config_action(mw.addonManager, self.addon_name, on_save)
+        cfg.on_config_action(
+            mw.addonManager, self.addon_name, on_save, initial_tab=initial_tab
+        )
 
     def setup_ui(self) -> None:
         if self.editor_widget:
@@ -263,7 +304,10 @@ class EFDRC:
             self.redo_alt_shortcut,
         ):
             if shortcut:
-                shortcut.setEnabled(enabled)
+                try:
+                    shortcut.setEnabled(enabled)
+                except RuntimeError:
+                    pass
 
     def _active_editor_field_idx(self) -> Optional[int]:
         if not self.editor:
@@ -313,7 +357,7 @@ class EFDRC:
         self.editor.web.eval(
             'require("anki/ui").loaded.then(() => {'
             f"const forceFocus = {json.dumps(force_refocus)};"
-            f"const targetIndex = {field_idx};"
+            f"const targetIndex = {int(field_idx)};"
             "const isEditable = (el) => !!el && ("
             "el.isContentEditable || el.tagName === 'TEXTAREA' || "
             "(el.tagName === 'INPUT' && !el.readOnly)"
@@ -383,7 +427,7 @@ class EFDRC:
 
         focus_js = "const fallbackIndex = null;"
         if field_idx is not None:
-            focus_js = f"const fallbackIndex = {field_idx};"
+            focus_js = f"const fallbackIndex = {int(field_idx)};"
 
         web.eval(
             'require("anki/ui").loaded.then(() => {'
@@ -416,10 +460,10 @@ class EFDRC:
         )
 
     def _on_editor_undo(self) -> None:
-        """Ctrl+Z handler.  Behaviour depends on undo config.
+        """Ctrl+Z handler. Behaviour depends on undo config.
 
         When ``enable_undo`` is on and style is not ``editor_only``,
-        this delegates to the snapshot-revert logic.  Otherwise it
+        this delegates to the snapshot-revert logic. Otherwise it
         performs a normal in-editor undo.
         """
         if (
@@ -432,6 +476,14 @@ class EFDRC:
 
     def _on_editor_redo(self) -> None:
         self._run_editor_history_action("redo")
+
+    @staticmethod
+    def _persist_note(note: Note) -> None:
+        col = getattr(mw, "col", None)
+        if col is not None and hasattr(col, "update_note"):
+            col.update_note(note)
+        elif hasattr(note, "flush"):
+            note.flush()
 
     def _on_card_restore_undo(self) -> None:
         """Reset the note (or focused field) to the snapshot taken when the editor was opened.
@@ -455,7 +507,9 @@ class EFDRC:
             if note is None or self.note_snapshot is None:
                 return
 
-            field_idx = self._active_editor_field_idx() or 0
+            field_idx = self._active_editor_field_idx()
+            if field_idx is None:
+                field_idx = 0
             changed = False
 
             if undo_style == "per_field":
@@ -471,7 +525,7 @@ class EFDRC:
                 if not changed:
                     tooltip("Nothing to revert in this field.")
                     return
-                tooltip(f"Field \"{field_name}\" reverted.")
+                tooltip(f'Field "{field_name}" reverted.')
             else:
                 # full_snapshot — revert all fields
                 for field_name, original_value in self.note_snapshot.items():
@@ -483,19 +537,30 @@ class EFDRC:
                     return
                 tooltip("Changes reverted to the state from when editing started.")
 
+            # Persist the reverted fields immediately so closing the editor without
+            # further edits does not reload stale changes from the database.
+            try:
+                self._persist_note(note)
+            except Exception as e:
+                logger.error(f"Failed to persist reverted note: {e}")
+
             # Reload the editor to reflect the restored values
             card = mw.reviewer.card if mw.reviewer else None
             if card:
                 self._set_editor_note(note, field_idx, card)
                 self.schedule_editor_refocus(field_idx, delay_ms=120, force=True)
 
-        # Flush current webview content → Python note object, then restore.
+        # Flush current webview content -> Python note object, then restore.
         save_now = getattr(
             self.editor, "call_after_note_saved",
             getattr(self.editor, "saveNow", None),
         )
         if callable(save_now):
-            save_now(_do_restore)
+            try:
+                save_now(_do_restore)
+            except Exception as e:
+                logger.error(f"Failed to flush editor before undo restore: {e}")
+                _do_restore()
         else:
             _do_restore()
 
@@ -529,7 +594,10 @@ class EFDRC:
     def _set_review_screen_visible(self, visible: bool) -> None:
         web = getattr(mw, "web", None)
         if web:
-            web.setVisible(visible)
+            try:
+                web.setVisible(visible)
+            except RuntimeError:
+                pass
 
     def _clear_editor_state(self) -> None:
         self.active_card_id = None
@@ -571,37 +639,38 @@ class EFDRC:
     def _wrap(self, txt: str, field: str, ctx: TemplateRenderContext) -> str:
         try:
             txt = txt or ""
+            if _ALREADY_WRAPPED_RE.match(txt):
+                return txt
             flds = ctx.note().model()["flds"]
             idx = next((i for i, fld in enumerate(flds) if fld["name"] == field), None)
             if idx is None:
                 # Field not in model (e.g. cloze:Text special syntax); don't wrap
                 return txt
-            
+
             # Add a class if the field is empty to help with selection
             # We ignore hidden AI-Hints blocks which might be present but visually empty
             check_txt = txt
             if "ai-hints-json" in check_txt.lower():
-                # Remove hidden AI-Hints metadata blocks for emptiness check
-                check_txt = re.sub(
-                    r'<div[^>]*class=["\']ai-hints-json["\'][^>]*>.*?</div>',
-                    "",
-                    check_txt,
-                    flags=re.DOTALL | re.IGNORECASE,
-                )
+                check_txt = _AI_HINTS_BLOCK_RE.sub("", check_txt)
 
             stripped = check_txt.strip().lower()
-            is_empty = not stripped or stripped in ("<br>", "<br/>", "<br />", "<div></div>")
-            cls = "efdrc-empty" if is_empty else ""
+            is_empty = not stripped or stripped in (
+                "<br>",
+                "<br/>",
+                "<br />",
+                "<div></div>",
+                "<div><br></div>",
+                "<div><br/></div>",
+                "<div><br /></div>",
+                "&nbsp;",
+            )
+            cls_attr = ' class="efdrc-empty"' if is_empty else ""
             # A span cannot legally contain block elements such as tables or
             # list items; browsers move those nodes outside the span, which
             # leaves the clickable outline incomplete. Use a block wrapper
             # for those fields so the whole rendered field stays together.
-            wrapper = "div" if re.search(
-                r"<(?:table|thead|tbody|tfoot|tr|th|td|ul|ol|li|p|div|h[1-6]|blockquote|pre)\b",
-                txt,
-                re.IGNORECASE,
-            ) else "span"
-            return f'<{wrapper} data-efdrc-idx="{idx}" class="{cls}">{txt}</{wrapper}>'
+            wrapper = "div" if _BLOCK_TAG_RE.search(txt) else "span"
+            return f'<{wrapper} data-efdrc-idx="{idx}"{cls_attr}>{txt}</{wrapper}>'
         except Exception:
             return txt or ""
 
@@ -621,20 +690,28 @@ class EFDRC:
         if filt:
             return txt
 
-        template_name = ""
-        try:
-            if card:
-                template_name = utils.template_name_for_card(card)
-        except Exception:
-            template_name = ""
+        # Unfiltered fields are only auto-wrapped when auto_enable is active
+        # and rendering the active card in the reviewer (never in Browser/preview).
+        if not self.config.get("auto_enable", True):
+            return txt
+        if getattr(ctx, "_browser", False) or getattr(mw, "state", None) != "review":
+            return txt
+        if not card:
+            return txt
+        reviewer = getattr(mw, "reviewer", None)
+        current_card = reviewer.card if reviewer and reviewer.card else None
+        if not current_card or current_card.id != card.id:
+            return txt
+
+        template_name = utils.template_name_for_card(card)
 
         cache_key = (
-            f"{ctx.note().model()['id']}::{template_name}::{field}::{filt or '_'}"
+            f"{ctx.note().model()['id']}::{template_name}::{field}::_"
         )
         if cache_key in self._filter_cache:
             return self._wrap(txt, field, ctx) if self._filter_cache[cache_key] else txt
 
-        if not card or not utils.field_allowed_for_card(card, field, self.config):
+        if not utils.field_allowed_for_card(card, field, self.config):
             self._filter_cache[cache_key] = False
             return txt
 
@@ -652,14 +729,18 @@ class EFDRC:
             web_content.css.append(f"/_addons/{addon_package}/web/efdrc.css")
             reviewer = getattr(mw, "reviewer", None)
             card = reviewer.card if reviewer and reviewer.card else None
+            is_io = False
+            if card is not None:
+                try:
+                    is_io = utils.note_is_image_occlusion(card.note())
+                except Exception:
+                    is_io = False
             js_conf = {
                 "modifier": self.config.get("trigger_modifier", "Ctrl"),
                 "action": self.config.get("trigger_action", "Click"),
                 "mode": "reviewer",
                 "showOutline": bool(self.config.get("show_outline", False)),
-                "isImageOcclusion": bool(
-                    card and utils.note_is_image_occlusion(card.note())
-                ),
+                "isImageOcclusion": is_io,
             }
             web_content.body += f"<script>EFDRC.setup({json.dumps(js_conf)});</script>"
             return
@@ -684,7 +765,7 @@ class EFDRC:
                 return (True, None)
         if message.startswith("EFDRC!edit#") and isinstance(context, Reviewer):
             try:
-                self.show_editor(int(message.split("#")[1]))
+                self.show_editor(int(message.split("#", 1)[1]))
             except Exception as exc:
                 tooltip(f"Error: {exc}")
             return (True, None)
@@ -748,18 +829,24 @@ class EFDRC:
     def on_state_did_change(self, new_state: str, old_state: str) -> None:
         if new_state == "review":
             self.schedule_editor_preload()
+            self.schedule_add_window_preload(delay_ms=2000)
             return
 
         self.cancel_editor_preload()
+        self.cancel_add_window_preload()
         if old_state == "review" or self._editor_is_visible() or self.is_saving:
             self.hide_editor(reload=False)
 
     def on_profile_will_close(self) -> None:
         self.profile_is_closing = True
         self.cancel_editor_preload()
+        self.cancel_add_window_preload()
+        self._filter_cache.clear()
+        self._last_synced_add_cards_deck_id = None
         self.hide_editor(reload=False)
         self._deactivate_reviewer_editor_preferences()
         self._set_review_screen_visible(True)
+        self._close_hidden_preloaded_add_cards()
         if self.editor:
             try:
                 self.editor.cleanup()
@@ -774,38 +861,42 @@ class EFDRC:
             self.editor_widget = None
             self.editor_container = None
 
-    def on_reviewer_rendered(self, _card: Card) -> None:
-        # Update AddCards deck if visible
+    def on_reviewer_rendered(self, card: Card) -> None:
+        # Keep reviewer JS in sync for per-card flags (e.g. Image Occlusion).
+        self._sync_reviewer_js_config(card)
+
+        # Update AddCards deck if visible and the review card's deck changed
         try:
-            add_cards = aqt.dialogs._dialogs["AddCards"][1]
+            add_cards = self._get_add_cards_dialog()
             if add_cards and add_cards.isVisible():
                 reviewer = getattr(mw, "reviewer", None)
                 current_card = getattr(reviewer, "card", None)
                 if current_card and getattr(mw, "col", None) is not None:
                     deck_id = current_card.current_deck_id()
-                    if hasattr(add_cards, "deck_chooser"):
-                        if add_cards.deck_chooser.selected_deck_id != deck_id:
-                            add_cards.deck_chooser.selected_deck_id = deck_id
-                            if hasattr(add_cards.deck_chooser, "on_deck_changed") and add_cards.deck_chooser.on_deck_changed:
-                                add_cards.deck_chooser.on_deck_changed(deck_id)
+                    if deck_id != self._last_synced_add_cards_deck_id:
+                        self._last_synced_add_cards_deck_id = deck_id
+                        if hasattr(add_cards, "deck_chooser"):
+                            if add_cards.deck_chooser.selected_deck_id != deck_id:
+                                add_cards.deck_chooser.selected_deck_id = deck_id
+                                deck_changed = getattr(
+                                    add_cards.deck_chooser, "on_deck_changed", None
+                                )
+                                if callable(deck_changed):
+                                    deck_changed(deck_id)
         except Exception as e:
             logger.error(f"Error updating AddCards deck to match reviewer: {e}")
 
         if not self._editor_is_visible():
-            # Reset defer count when editor is hidden to allow fresh deferral on next edit
-            self._defer_count = 0
             return
 
         reviewer = getattr(mw, "reviewer", None)
         current_card_id = reviewer.card.id if reviewer and reviewer.card else None
         if not current_card_id or current_card_id != self.active_card_id:
             self.hide_editor(reload=False)
-            self._defer_count = 0
             return
 
         # Reviewer redraws can happen while editing the same note; keep the
         # card hidden so the editor stays visually in control.
-        # Use shorter delay for content updates when editor is visible
         self._set_review_screen_visible(False)
         self.schedule_editor_refocus()
 
@@ -818,16 +909,9 @@ class EFDRC:
         current_card_id = current_card.id if current_card else None
         if not current_card_id or current_card_id != self.active_card_id:
             return False
-        if not getattr(changes, "note_text", False):
+        if getattr(changes, "study_queues", False):
             return False
-        
-        # Check if this is a content update vs a full card change
-        # Use configurable threshold to reduce unnecessary defers
-        defer_count = getattr(self, "_defer_count", 0)
-        if defer_count < 3:
-            self._defer_count = defer_count + 1
-            return True
-        return False
+        return bool(getattr(changes, "note_text", False))
 
     def should_auto_wrap_card(self, card: Card) -> bool:
         reviewer = getattr(mw, "reviewer", None)
@@ -921,9 +1005,11 @@ class EFDRC:
             return
 
         self._activate_reviewer_editor_preferences()
-        note = mw.reviewer.card.note() if mw.reviewer.card else None
         try:
+            note = mw.reviewer.card.note() if mw.reviewer.card else None
             self._ensure_editor_ready(note)
+        except Exception as e:
+            logger.error(f"Failed to preload embedded editor: {e}")
         finally:
             if not self._editor_is_visible():
                 self._deactivate_reviewer_editor_preferences()
@@ -956,14 +1042,36 @@ class EFDRC:
             return
         self.cancel_editor_preload()
 
-        card = mw.reviewer.card
+        reviewer = getattr(mw, "reviewer", None)
+        card = reviewer.card if reviewer and reviewer.card else None
         if not card:
             tooltip("No active card to edit.")
             return
 
-        note = card.note()
+        try:
+            note = card.note()
+        except Exception as e:
+            if _is_missing_card_error(e):
+                tooltip("Card no longer exists.")
+                return
+            raise
+
+        field_count = len(getattr(note, "fields", []))
+        if field_count == 0:
+            tooltip("This note has no editable fields.")
+            return
+        if field_idx < 0 or field_idx >= field_count:
+            field_idx = 0
+
         self._activate_reviewer_editor_preferences()
-        self._ensure_editor_ready(note)
+        try:
+            self._ensure_editor_ready(note)
+        except Exception as e:
+            logger.error(f"Failed to initialize embedded editor: {e}")
+            self._deactivate_reviewer_editor_preferences()
+            tooltip("Editor could not be initialized.")
+            return
+
         if not self.editor or not self.editor_widget:
             tooltip("Editor could not be initialized.")
             self._deactivate_reviewer_editor_preferences()
@@ -976,11 +1084,16 @@ class EFDRC:
         self.note_snapshot = {name: value for name, value in note.items()}
         self._suspend_main_window_undo_shortcuts()
         self._set_shortcuts_enabled(True)
-        self._set_review_screen_visible(False)
         try:
             self.editor_widget.show()
         except RuntimeError:
-            pass
+            self._restore_main_window_undo_shortcuts()
+            self._set_shortcuts_enabled(False)
+            self._deactivate_reviewer_editor_preferences()
+            self._clear_editor_state()
+            return
+
+        self._set_review_screen_visible(False)
         self._set_editor_note(note, field_idx, card)
         self.schedule_editor_refocus(field_idx, delay_ms=120, force=True)
         if self.done_btn:
@@ -990,7 +1103,6 @@ class EFDRC:
                 pass
 
     def hide_editor(self, reload: bool = True) -> None:
-        self._defer_count = 0
         self.reload_after_save = reload and getattr(mw, "state", None) == "review"
         self._restore_main_window_undo_shortcuts()
         self._deactivate_reviewer_editor_preferences()
@@ -1026,17 +1138,26 @@ class EFDRC:
             self.editor, "call_after_note_saved", getattr(self.editor, "saveNow", None)
         )
         if callable(save_now):
-            save_now(self._on_save_done)
+            try:
+                save_now(self._on_save_done)
+            except Exception as e:
+                logger.error(f"Error saving embedded editor note: {e}")
+                self._on_save_done()
         else:
             self._on_save_done()
 
     def _on_save_done(self) -> None:
-        self.is_saving = False
-        if self.reload_after_save:
-            self.reload_reviewer()
-        self._clear_editor_state()
+        try:
+            self.is_saving = False
+            if self.reload_after_save:
+                self.reload_reviewer()
+        finally:
+            self.is_saving = False
+            self._clear_editor_state()
 
     def reload_reviewer(self) -> None:
+        if getattr(mw, "col", None) is None or getattr(mw, "state", None) != "review":
+            return
         reviewer = mw.reviewer
         if reviewer and reviewer.card:
             timer_started = getattr(
@@ -1047,7 +1168,9 @@ class EFDRC:
             except Exception as e:
                 if not _is_missing_card_error(e):
                     raise
-                logger.warning(f"Card no longer exists after save ({getattr(reviewer.card, 'id', '?')}); advancing: {e}")
+                logger.warning(
+                    f"Card no longer exists after save ({getattr(reviewer.card, 'id', '?')}); advancing: {e}"
+                )
                 reviewer.card = None
                 try:
                     reviewer.nextCard()
@@ -1086,6 +1209,42 @@ class EFDRC:
                     except Exception:
                         pass
 
+    @staticmethod
+    def _get_add_cards_dialog() -> Optional[Any]:
+        dialogs = getattr(aqt.dialogs, "_dialogs", None)
+        if not isinstance(dialogs, dict):
+            return None
+        entry = dialogs.get("AddCards")
+        if not entry or len(entry) < 2:
+            return None
+        return entry[1]
+
+    @staticmethod
+    def _set_add_cards_dialog(instance: Optional[Any]) -> None:
+        dialogs = getattr(aqt.dialogs, "_dialogs", None)
+        if isinstance(dialogs, dict) and "AddCards" in dialogs and len(dialogs["AddCards"]) >= 2:
+            dialogs["AddCards"][1] = instance
+
+    def _close_hidden_preloaded_add_cards(self) -> None:
+        add_cards = self._get_add_cards_dialog()
+        if add_cards is None:
+            return
+        try:
+            if add_cards.isVisible():
+                return
+        except RuntimeError:
+            self._set_add_cards_dialog(None)
+            return
+
+        orig_close = getattr(add_cards, "_efdrn_original_close", None)
+        try:
+            if callable(orig_close):
+                orig_close()
+            else:
+                add_cards.close()
+        except Exception as e:
+            logger.debug(f"Failed to close hidden preloaded AddCards: {e}")
+
     def _patch_dialogs_open(self) -> None:
         if getattr(aqt.dialogs, "_efdrn_wrapped", False):
             return
@@ -1094,6 +1253,8 @@ class EFDRC:
         original_mark_closed = aqt.dialogs.markClosed
 
         def patched_open(name: str, *args: Any, **kwargs: Any) -> Any:
+            if name == "AddCards":
+                self.cancel_add_window_preload()
             instance = original_open(name, *args, **kwargs)
             if name == "AddCards" and instance:
                 try:
@@ -1102,14 +1263,24 @@ class EFDRC:
                     current_card = getattr(reviewer, "card", None)
                     if getattr(mw, "state", None) == "review" and current_card:
                         deck_id = current_card.current_deck_id()
+                        self._last_synced_add_cards_deck_id = deck_id
                         if hasattr(instance, "deck_chooser"):
                             instance.deck_chooser.selected_deck_id = deck_id
-                            deck_changed = getattr(instance.deck_chooser, "on_deck_changed", None)
+                            deck_changed = getattr(
+                                instance.deck_chooser, "on_deck_changed", None
+                            )
                             if callable(deck_changed):
                                 deck_changed(deck_id)
-                    
+
                     if not instance.isVisible():
                         instance.show()
+                    if getattr(instance, "_efdrn_needs_screen_bounds_check", False):
+                        instance._efdrn_needs_screen_bounds_check = False
+                        ensure_bounds = getattr(
+                            aqt.utils, "ensureWidgetInScreenBoundaries", None
+                        )
+                        if callable(ensure_bounds):
+                            ensure_bounds(instance)
                     instance.raise_()
                     instance.activateWindow()
                 except Exception as e:
@@ -1118,86 +1289,86 @@ class EFDRC:
 
         def patched_mark_closed(name: str) -> None:
             original_mark_closed(name)
-            if name == "AddCards":
-                self.schedule_add_window_preload(delay_ms=1000)
+            if name == "AddCards" and getattr(mw, "state", None) == "review":
+                self.schedule_add_window_preload(delay_ms=2000)
 
         patched_open._efdrn_wrapped = True  # type: ignore[attr-defined]
         aqt.dialogs._efdrn_wrapped = True  # type: ignore[attr-defined]
         aqt.dialogs.open = patched_open
         aqt.dialogs.markClosed = patched_mark_closed
 
-
-
     def on_profile_did_open(self) -> None:
         self.profile_is_closing = False
         self.add_window_last_deck_id = None
-        self.schedule_add_window_preload(delay_ms=1000)
+        self._last_synced_add_cards_deck_id = None
+        self._filter_cache.clear()
 
-    def schedule_add_window_preload(self, delay_ms: int = 1000) -> None:
-        if not self.config.get("preload_add_window", True):
+    def cancel_add_window_preload(self) -> None:
+        if self.add_window_preload_timer.isActive():
+            self.add_window_preload_timer.stop()
+
+    def schedule_add_window_preload(self, delay_ms: int = 2000) -> None:
+        if not self.config.get("preload_add_window", False):
+            return
+        if getattr(mw, "state", None) != "review":
             return
         if not getattr(mw, "col", None):
             return
         if getattr(self, "profile_is_closing", False):
             return
-        if aqt.dialogs._dialogs["AddCards"][1] is not None:
+        if self._get_add_cards_dialog() is not None:
+            return
+        if self.add_window_preload_timer.isActive():
             return
 
-        QTimer.singleShot(delay_ms, self._preload_add_window)
-
-    @staticmethod
-    def _force_window_handle(instance: aqt.addcards.AddCards, context: str) -> None:
-        """Give a preloaded (never-shown) AddCards a native window handle.
-
-        AddCards.__init__ calls restoreGeom -> ensureWidgetInScreenBoundaries,
-        which reschedules itself every 50ms until the window has a handle:
-
-            handle = window.windowHandle()
-            if not handle:
-                aqt.mw.progress.timer(50, lambda: ..., False, parent=widget)
-
-        We preload with show() stubbed out, so the dialog never becomes visible
-        and would never get a handle: the retry chain then runs forever,
-        retaining one dead QTimer per tick (~1200/min, measured). Because each
-        timer is parented to the dialog and its closure captures `instance`,
-        those retries also pin the whole hidden dialog between reloads.
-
-        winId() creates the native handle without showing the window, so the
-        chain stops after its first tick and the preload stays invisible.
-        """
-        try:
-            if instance.windowHandle() is None:
-                instance.winId()
-        except Exception as e:
-            logger.error(f"Failed to create window handle during {context}: {e}")
+        self.add_window_preload_timer.start(delay_ms)
 
     def _preload_add_window(self) -> None:
-        if not self.config.get("preload_add_window", True):
+        if not self.config.get("preload_add_window", False):
+            return
+        if getattr(mw, "state", None) != "review":
             return
         if not getattr(mw, "col", None):
             return
         if getattr(self, "profile_is_closing", False):
             return
-        if aqt.dialogs._dialogs["AddCards"][1] is not None:
+        if self._get_add_cards_dialog() is not None:
             return
 
         logger.debug("Preloading AddCards window...")
         has_local_show = "show" in aqt.addcards.AddCards.__dict__
         original_show = aqt.addcards.AddCards.show
-        
+
+        # Suppress ensureWidgetInScreenBoundaries during hidden construction so
+        # restoreGeom does not start Anki's 50ms QTimer retry loop (and without
+        # calling winId(), which would synchronously realize a WebEngineView on
+        # the main thread). The bounds check is deferred to patched_open().
+        has_utils_bounds = hasattr(aqt.utils, "ensureWidgetInScreenBoundaries")
+        original_utils_bounds = getattr(
+            aqt.utils, "ensureWidgetInScreenBoundaries", None
+        )
+        has_addcards_bounds = hasattr(aqt.addcards, "ensureWidgetInScreenBoundaries")
+        original_addcards_bounds = getattr(
+            aqt.addcards, "ensureWidgetInScreenBoundaries", None
+        )
+
         aqt.addcards.AddCards.show = lambda self: None
-        
+        if has_utils_bounds:
+            aqt.utils.ensureWidgetInScreenBoundaries = lambda _widget: None
+        if has_addcards_bounds:
+            aqt.addcards.ensureWidgetInScreenBoundaries = lambda _widget: None
+
         original_deck_id = None
         if getattr(mw, "col", None) is not None:
             try:
                 original_deck_id = mw.col.decks.selected()
             except Exception as e:
                 logger.error(f"Failed to get current deck ID before preload: {e}")
-        
+
         try:
             instance = aqt.addcards.AddCards(mw)
-            self._force_window_handle(instance, "preload")
-            aqt.dialogs._dialogs["AddCards"][1] = instance
+            instance._efdrn_needs_screen_bounds_check = True
+            self._set_add_cards_dialog(instance)
         except Exception as e:
             logger.error(f"Failed to preload AddCards: {e}")
         finally:
@@ -1208,112 +1379,42 @@ class EFDRC:
                     del aqt.addcards.AddCards.show
                 except AttributeError:
                     pass
-            if original_deck_id is not None:
+            if has_utils_bounds:
+                aqt.utils.ensureWidgetInScreenBoundaries = original_utils_bounds
+            if has_addcards_bounds:
+                aqt.addcards.ensureWidgetInScreenBoundaries = original_addcards_bounds
+            if original_deck_id is not None and getattr(mw, "col", None) is not None:
                 try:
                     mw.col.decks.select(original_deck_id)
                 except Exception as e:
                     logger.error(f"Failed to restore current deck ID after preload: {e}")
 
-    def on_reviewer_did_show_question(self, card: Card) -> None:
-        from aqt.reviewer import Reviewer
-        from anki.cards import Card as AnkiCard
-
-        reviewer = getattr(mw, "reviewer", None)
-        if not reviewer:
-            return
-        
-        current_card = reviewer.card
-        if current_card and current_card.id == card.id:
-            return
-            
-        self.cancel_editor_preload()
-        
-        if not getattr(mw, "col", None):
-            return
-            
-        if self.config.get("preload_add_window", True):
-            if not aqt.dialogs._dialogs["AddCards"][1]:
-                QTimer.singleShot(50, self._preload_add_window_fast)
-        
-        # Preload card content for faster loading
-        if card.id:
-            QTimer.singleShot(100, lambda: self._preload_card_content_fast(card))
-
-    def _preload_card_content_fast(self, card: Card) -> None:
-        if not getattr(mw, "col", None):
-            return
-        
-        reviewer = getattr(mw, "reviewer", None)
-        if not reviewer:
-            return
-        
-        # Get card from collection to ensure we have the latest data
-        try:
-            fresh_card = mw.col.getCard(card.id)
-            if fresh_card:
-                # Ensure reviewer has the updated card
-                reviewer.card = fresh_card
-        except Exception as e:
-            logger.debug(f"Failed to preload card content fast: {e}")
-
-    def _preload_add_window_fast(self) -> None:
-        if not self.config.get("preload_add_window", True):
-            return
-        if not getattr(mw, "col", None):
-            return
-        if getattr(self, "profile_is_closing", False):
-            return
-        if aqt.dialogs._dialogs["AddCards"][1] is not None:
-            return
-
-        logger.debug("Fast preloading AddCards window...")
-        has_local_show = "show" in aqt.addcards.AddCards.__dict__
-        original_show = aqt.addcards.AddCards.show
-        
-        aqt.addcards.AddCards.show = lambda self: None
-        
-        original_deck_id = None
-        if getattr(mw, "col", None) is not None:
-            try:
-                original_deck_id = mw.col.decks.selected()
-            except Exception as e:
-                logger.error(f"Failed to get current deck ID before fast preload: {e}")
-        
-        try:
-            instance = aqt.addcards.AddCards(mw)
-            self._force_window_handle(instance, "fast preload")
-            aqt.dialogs._dialogs["AddCards"][1] = instance
-        except Exception as e:
-            logger.error(f"Failed to fast preload AddCards: {e}")
-        finally:
-            if has_local_show:
-                aqt.addcards.AddCards.show = original_show
-            else:
-                try:
-                    del aqt.addcards.AddCards.show
-                except AttributeError:
-                    pass
-            if original_deck_id is not None:
-                try:
-                    mw.col.decks.select(original_deck_id)
-                except Exception as e:
-                    logger.error(f"Failed to restore current deck ID after fast preload: {e}")
-
     def on_add_cards_did_init(self, add_cards: aqt.addcards.AddCards) -> None:
         original_close = add_cards._close
-        
+        add_cards._efdrn_original_close = original_close
+
         def custom_close() -> None:
-            if getattr(self, "profile_is_closing", False):
+            if (
+                getattr(self, "profile_is_closing", False)
+                or not self.config.get("preload_add_window", False)
+                or getattr(mw, "col", None) is None
+            ):
                 original_close()
             else:
                 if hasattr(add_cards, "deck_chooser"):
                     self.add_window_last_deck_id = add_cards.deck_chooser.selected_deck_id
+                save_geom = getattr(aqt.utils, "saveGeom", None)
+                if callable(save_geom):
+                    try:
+                        save_geom(add_cards, "add")
+                    except Exception:
+                        pass
                 add_cards.hide()
                 try:
                     add_cards._load_new_note()
                 except Exception as e:
                     logger.error(f"Error resetting note on close: {e}")
-                    
+
         add_cards._close = custom_close
 
 
@@ -1448,24 +1549,32 @@ if not getattr(anki.template.TemplateRenderContext._partially_render, "_efdrn_wr
             except Exception:
                 modified_template = None
             if modified_template is not None:
-                # Force the template's internal ord to match the card's actual ord.
-                # This prevents Anki's backend from incorrectly assuming it's rendering Cloze 1
-                # (which happens because Cloze templates inherently have ord=0).
-                modified_template["ord"] = self._card.ord
-                out = self._col._backend.render_uncommitted_card_legacy(
-                    note=self._note._to_backend_note(),
-                    card_ord=self._card.ord,
-                    template=to_json_bytes(modified_template),
-                    fill_empty=self._fill_empty,
-                    partial_render=True,
-                )
-                return anki.template.PartiallyRenderedCard.from_proto(out)
+                try:
+                    # Force the template's internal ord to match the card's actual ord.
+                    # This prevents Anki's backend from incorrectly assuming it's rendering Cloze 1
+                    # (which happens because Cloze templates inherently have ord=0).
+                    modified_template["ord"] = self._card.ord
+                    out = self._col._backend.render_uncommitted_card_legacy(
+                        note=self._note._to_backend_note(),
+                        card_ord=self._card.ord,
+                        template=to_json_bytes(modified_template),
+                        fill_empty=self._fill_empty,
+                        partial_render=True,
+                    )
+                    return anki.template.PartiallyRenderedCard.from_proto(out)
+                except Exception as e:
+                    logger.warning(f"Fallback to default template render after error: {e}")
         return _efdrn_original_partially_render(self)
 
     _efdrn_partially_render._efdrn_wrapped = True  # type: ignore[attr-defined]
     anki.template.TemplateRenderContext._partially_render = _efdrn_partially_render
 
-if not getattr(aqt.addcards.AddCards.on_notetype_change, "_efdrn_wrapped", False):
+if (
+    hasattr(aqt, "addcards")
+    and hasattr(aqt.addcards, "AddCards")
+    and hasattr(aqt.addcards.AddCards, "on_notetype_change")
+    and not getattr(aqt.addcards.AddCards.on_notetype_change, "_efdrn_wrapped", False)
+):
     _efdrn_original_on_notetype_change = aqt.addcards.AddCards.on_notetype_change
 
     def _efdrn_addcards_on_notetype_change(

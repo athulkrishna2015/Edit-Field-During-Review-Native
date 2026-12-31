@@ -2,6 +2,13 @@
 
 All notable changes to **Edit Field During Review Native** are documented in this file.
 
+## 8.1.0 - 2026-12-31
+
+- **Startup Stall Fix**: Removed Add Cards preloading at startup/profile open, which could stall Anki for ~6 s while realizing the hidden window's WebEngine view. Preloading is now opt-in (`preload_add_window` defaults to off) and, when enabled, schedules lazily after entering review via a single cancellable timer; the hidden window no longer forces a native handle (`winId()`), and closing Add Cards destroys it normally (saving geometry first when preloading is on) instead of leaking it hidden.
+- **Reviewer Fixes**: Auto-enable no longer wraps fields when disabled, in the Card Browser/preview, or for a non-active card; template rewriting is HTML-aware and skips attributes, `<script>`, `<style>`, and comments; custom-undo reverts are persisted to the database; a save/reload exception no longer leaves the editor permanently locked (`is_saving`); negative/out-of-range field indices from the bridge are rejected; Image Occlusion state and JS listeners stay in sync across cards without duplicates; reviewer-refresh deferral no longer caps out after 3 edits.
+- **Config & Logging Fixes**: Opening config with no collection loaded no longer wipes saved exclusions; Enable/Disable All only touches checkable items; the Log tab disconnects cleanly on close (no leaked tabs or deleted-widget crashes); the log file is now bounded/rotating (512 KiB, 2 backups); settings saved from the post-update Support dialog apply immediately.
+- **Tests**: Added `tests/test_edge_cases.py` regression suite (21 tests total) and run the full suite in the release workflow.
+
 ## 8.0.0 - 2026-11-18
 
 - **Audio Fix**: Prevented reviewer refresh/redraw from replaying card audio while the embedded editor is open (for example when Alt-Tabbing or regaining window focus).
